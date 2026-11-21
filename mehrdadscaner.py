@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlunparse, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 
@@ -239,7 +239,7 @@ def parse_vless_url(url: str) -> VlessProfile:
     sni = first_query_value(query, "sni") or parsed.hostname
     host = first_query_value(query, "host") or sni
     path = unquote(first_query_value(query, "path") or "/")
-    transport = first_query_value(query, "type") or ""
+    transport = first_query_value(query, "type") or first_query_value(query, "net") or ""
     security = first_query_value(query, "security") or ""
     remark = unquote(parsed.fragment or "")
 
@@ -274,6 +274,20 @@ def profile_query(profile: VlessProfile) -> dict[str, list[str]]:
 
 def query_value(profile: VlessProfile, key: str, default: str = "") -> str:
     return first_query_value(profile_query(profile), key) or default
+
+
+def query_json_value(profile: VlessProfile, *keys: str) -> dict | list | None:
+    for key in keys:
+        raw = query_value(profile, key)
+        if not raw:
+            continue
+        try:
+            value = json.loads(unquote(raw))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, (dict, list)):
+            return value
+    return None
 
 
 def first_query_value(query: dict[str, list[str]], key: str) -> str | None:
@@ -1559,9 +1573,17 @@ def xray_outbound_for(profile: VlessProfile, result: ScanResult) -> dict:
     user = {"id": profile.uuid, "encryption": encryption}
     if flow:
         user["flow"] = flow
+    packet_encoding = query_value(profile, "packetEncoding", "")
+    if packet_encoding:
+        user["packetEncoding"] = packet_encoding
 
+    transport_method = {
+        "tcp": "raw",
+        "ws": "websocket",
+        "kcp": "mkcp",
+    }.get(profile.transport.lower(), profile.transport.lower() or "raw")
     stream_settings: dict = {
-        "network": profile.transport or "tcp",
+        "method": transport_method,
         "security": profile.security or "none",
     }
     if profile.security.lower() == "tls":
@@ -1576,10 +1598,43 @@ def xray_outbound_for(profile: VlessProfile, result: ScanResult) -> dict:
                 item.strip() for item in alpn_raw.split(",") if item.strip()
             ]
         stream_settings["tlsSettings"] = tls_settings
+    elif profile.security.lower() == "reality":
+        reality_settings: dict = {
+            "serverName": query_value(profile, "sni", profile.sni),
+            "fingerprint": fp or "chrome",
+            "password": query_value(
+                profile, "password", query_value(profile, "pbk", query_value(profile, "publicKey", ""))
+            ),
+            "shortId": query_value(profile, "shortId", query_value(profile, "sid", "")),
+            "spiderX": unquote(query_value(profile, "spiderX", query_value(profile, "spx", ""))),
+        }
+        mldsa_verify = query_value(profile, "mldsa65Verify", query_value(profile, "pqv", ""))
+        if mldsa_verify:
+            reality_settings["mldsa65Verify"] = mldsa_verify
+        stream_settings["realitySettings"] = reality_settings
     if profile.transport.lower() == "ws":
         stream_settings["wsSettings"] = {
             "path": profile.path,
             "headers": {"Host": profile.host},
+        }
+        early_data = query_value(profile, "ed", "")
+        early_header = query_value(profile, "eh", "")
+        if early_data.isdigit() and int(early_data) > 0:
+            stream_settings["wsSettings"]["maxEarlyData"] = int(early_data)
+        if early_header:
+            stream_settings["wsSettings"]["earlyDataHeaderName"] = early_header
+    if profile.transport.lower() == "grpc":
+        grpc_settings: dict = {"serviceName": query_value(profile, "serviceName", query_value(profile, "service", ""))}
+        authority = query_value(profile, "authority", "")
+        if authority:
+            grpc_settings["authority"] = authority
+        if query_value(profile, "mode", "").lower() in {"multi", "multimode"}:
+            grpc_settings["multiMode"] = True
+        stream_settings["grpcSettings"] = grpc_settings
+    if profile.transport.lower() == "httpupgrade":
+        stream_settings["httpupgradeSettings"] = {
+            "path": profile.path,
+            "host": profile.host,
         }
     if profile.transport.lower() == "xhttp":
         xhttp_settings: dict = {"path": profile.path, "host": profile.host}
@@ -1592,7 +1647,23 @@ def xray_outbound_for(profile: VlessProfile, result: ScanResult) -> dict:
                 xhttp_settings["extra"] = json.loads(extra_raw)
             except json.JSONDecodeError:
                 xhttp_settings["extra"] = extra_raw
+        for key, value in (
+            ("scMaxEachPostBytes", "scMaxEachPostBytes"),
+            ("scMinPostsIntervalMs", "scMinPostsIntervalMs"),
+            ("xPaddingBytes", "xPaddingBytes"),
+        ):
+            raw = query_value(profile, value, "")
+            if raw:
+                xhttp_settings[key] = raw
+        for key in ("noSSEHeader",):
+            raw = query_value(profile, key, "")
+            if raw:
+                xhttp_settings[key] = raw.lower() in {"1", "true", "yes"}
         stream_settings["xhttpSettings"] = xhttp_settings
+
+    finalmask = query_json_value(profile, "finalmask", "finalMask")
+    if finalmask is not None:
+        stream_settings["finalmask"] = finalmask
 
     return {
         "protocol": "vless",
@@ -1747,12 +1818,29 @@ def fetch_through_http_proxy(
     return elapsed_ms(start), code
 
 
+def transfer_url_with_size(url: str, byte_count: int) -> str:
+    """Keep Cloudflare's speed endpoint aligned with the requested byte count."""
+    parts = urlsplit(url)
+    if "speed.cloudflare.com" not in parts.netloc or "/__down" not in parts.path:
+        return url
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["bytes"] = str(byte_count)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
 def download_through_http_proxy(
     local_port: int, url: str, timeout: float, max_bytes: int
 ) -> tuple[float | None, int, int]:
     proxy_url = f"http://127.0.0.1:{local_port}"
     opener = build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0 MehrScanner/1.0"})
+    request = Request(
+        transfer_url_with_size(url, max_bytes),
+        headers={
+            "User-Agent": "Mozilla/5.0 MehrScanner/1.0",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
     start = time.perf_counter()
     received = 0
     try:
@@ -1777,7 +1865,7 @@ def upload_through_http_proxy(
 ) -> tuple[float | None, int, int]:
     proxy_url = f"http://127.0.0.1:{local_port}"
     opener = build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    payload = b"0" * payload_bytes
+    payload = os.urandom(payload_bytes)
     request = Request(
         url,
         data=payload,
@@ -1785,6 +1873,7 @@ def upload_through_http_proxy(
         headers={
             "User-Agent": "Mozilla/5.0 MehrScanner/1.0",
             "Content-Type": "application/octet-stream",
+            "Cache-Control": "no-cache",
         },
     )
     start = time.perf_counter()

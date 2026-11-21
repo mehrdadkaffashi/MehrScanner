@@ -878,15 +878,16 @@ class ScannerApp(WINDOW_BASE):
                     "--neighbor-radius", "0",
                     "--neighbor-limit", str(candidate_count),
                     "--no-reuse-clean-candidates",
-                    "--skip-stage1",
                     "--xray",
+                    "--xray-during-scan",
+                    "--stage2-count", str(candidate_count),
                 ])
         return command
 
     def _scan_ips_from_directory(self, directory: Path) -> list[str]:
         ips: list[str] = []
         seen: set[str] = set()
-        for filename in ("xray_validated.csv", "hits.csv", "results.csv", "clean_candidates.txt"):
+        for filename in ("hits.csv", "clean_candidates.txt", "xray_validated.csv", "results.csv"):
             path = directory / filename
             if not path.exists():
                 continue
@@ -894,6 +895,8 @@ class ScannerApp(WINDOW_BASE):
                 if path.suffix == ".csv":
                     with path.open("r", encoding="utf-8", newline="") as handle:
                         for row in csv.DictReader(handle):
+                            if filename == "xray_validated.csv" and (row.get("ok") or "").strip().lower() != "true":
+                                continue
                             ip = (row.get("ip") or "").strip()
                             if ip and ip not in seen:
                                 seen.add(ip)
