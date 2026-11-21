@@ -135,7 +135,7 @@ class ScannerApp(WINDOW_BASE):
         self.blocked_egress_ips = tk.StringVar()
         self.xray_path = tk.StringVar()
         self.run_stage2 = tk.BooleanVar(value=True)
-        self.stage2_during_scan = tk.BooleanVar(value=False)
+        self.stage2_during_scan = tk.BooleanVar(value=True)
         self.stage2_count = tk.StringVar(value="3000")
         self.xray_concurrency = tk.StringVar(value="4")
         self.xray_timeout = tk.StringVar(value="10")
