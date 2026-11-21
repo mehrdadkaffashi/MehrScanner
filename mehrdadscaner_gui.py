@@ -55,7 +55,7 @@ DARK_THEMES = {"darkly", "superhero", "vapor", "solar", "cyborg"}
 PERSIAN_UI = {
     "Previous scans": "اسکن‌های قبلی", "Rescan": "اسکن دوباره", "Refresh": "تازه‌سازی", "Delete": "حذف",
     "Stage 1 finds candidates. Stage 2 validates the tunnel and measures download/upload.": "مرحله اول کاندیداها را پیدا می‌کند؛ مرحله دوم تونل را تأیید و دانلود/آپلود را اندازه‌گیری می‌کند.",
-    "Stage 1 candidate scan": "اسکن کاندیدا - مرحله اول", "Stage 2 validation and speed": "اعتبارسنجی و سرعت - مرحله دوم",
+    "Stage 1 candidate scan": "اسکن کاندیدا - مرحله اول", "Stage 2 validation and speed": "اعتبارسنجی و سرعت - مرحله دوم", "Unified scan": "اسکن یکپارچه", "Verification settings": "تنظیمات اعتبارسنجی",
     "Specific IPs/CIDRs (comma-separated, optional)": "IP یا CIDR مشخص (با کاما جدا شود)",
     "Parallel checks": "بررسی هم‌زمان", "Candidates per batch": "کاندیدا در هر دسته",
     "Stop after clean hits": "توقف پس از IPهای سالم", "Timeout (seconds)": "مهلت (ثانیه)",
@@ -227,10 +227,10 @@ class ScannerApp(WINDOW_BASE):
         controls.columnconfigure(0, weight=1)
         controls.columnconfigure(1, weight=1)
 
-        phase1 = ttk.LabelFrame(controls, text="Stage 1 candidate scan", padding=12)
+        phase1 = ttk.LabelFrame(controls, text="Unified scan", padding=12)
         phase1.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         phase1.columnconfigure(1, weight=1)
-        phase2 = ttk.LabelFrame(controls, text="Stage 2 validation and speed", padding=12)
+        phase2 = ttk.LabelFrame(controls, text="Verification settings", padding=12)
         phase2.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         ttk.Label(phase1, text="Specific IPs/CIDRs (comma-separated, optional)").grid(
             row=0, column=0, sticky="w", padx=(0, 10), pady=3
@@ -268,13 +268,10 @@ class ScannerApp(WINDOW_BASE):
         )
 
         ttk.Checkbutton(
-            phase2, text="Run Stage 2 validation", variable=self.run_stage2
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
-        ttk.Checkbutton(
             phase2,
             text="Fast mode: validate early clean IPs while Stage 1 scans",
             variable=self.stage2_during_scan,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 7))
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
         self._add_grid_fields(
             phase2,
             [
@@ -287,7 +284,7 @@ class ScannerApp(WINDOW_BASE):
                 ("Upload KB per IP", self.upload_kb),
                 ("Validation URL", self.test_url),
             ],
-            start_row=2,
+            start_row=1,
         )
 
         results_pane = ttk.Panedwindow(self, orient="horizontal")
@@ -375,7 +372,6 @@ class ScannerApp(WINDOW_BASE):
         ttk.Button(stage2_buttons, text="Copy All Configs", command=lambda: self.copy_configs("stage2", selected_only=False)).grid(row=0, column=5)
 
         self._configure_tree_stripes()
-        results_pane.add(phase1_results_frame, weight=1)
         results_pane.add(results_frame, weight=1)
 
         bottom = ttk.Frame(self, padding=(18, 0, 18, 14))
@@ -815,6 +811,8 @@ class ScannerApp(WINDOW_BASE):
             command.append("--use-system-proxy")
         if self.check_tun.get():
             command.append("--check-tun")
+        # A unified scan always returns verified IPs; Stage 1 remains an internal pre-filter.
+        self.run_stage2.set(True)
         if self.run_stage2.get():
             download_bytes = int(positive_float_or_zero(self.download_kb.get(), "Download KB") * 1024)
             upload_bytes = int(positive_float_or_zero(self.upload_kb.get(), "Upload KB") * 1024)
@@ -887,7 +885,7 @@ class ScannerApp(WINDOW_BASE):
     def _scan_ips_from_directory(self, directory: Path) -> list[str]:
         ips: list[str] = []
         seen: set[str] = set()
-        for filename in ("hits.csv", "clean_candidates.txt", "xray_validated.csv", "results.csv"):
+        for filename in ("valid_ips.txt", "hits.csv", "clean_candidates.txt", "xray_validated.csv", "results.csv"):
             path = directory / filename
             if not path.exists():
                 continue
@@ -936,7 +934,7 @@ class ScannerApp(WINDOW_BASE):
             self._clear_control_flags()
             self.active_output_dir.mkdir(parents=True, exist_ok=True)
             # Clear previous stage 2 results
-            for fname in ("xray_validated.csv", "xray_validated.json", "xray_validated_ips.txt", "vless_xray_validated_configs.txt"):
+            for fname in ("valid_ips.txt", "xray_validated.csv", "xray_validated.json", "xray_validated_ips.txt", "vless_xray_validated_configs.txt"):
                 path = self.active_output_dir / fname
                 if path.exists():
                     path.unlink()
@@ -1422,6 +1420,7 @@ class ScannerApp(WINDOW_BASE):
             "vless_top_configs.txt",
             "hits.csv",
             "hits.jsonl",
+            "valid_ips.txt",
             "xray_validated_ips.txt",
             "xray_validated.csv",
             "xray_validated.json",

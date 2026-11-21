@@ -2169,6 +2169,9 @@ def write_xray_outputs(
     (out_dir / "xray_validated_ips.txt").write_text(
         "\n".join(item.ip for item in good) + ("\n" if good else ""), encoding="utf-8"
     )
+    (out_dir / "valid_ips.txt").write_text(
+        "\n".join(item.ip for item in good) + ("\n" if good else ""), encoding="utf-8"
+    )
     (out_dir / "xray_validated.json").write_text(
         json.dumps([asdict(item) for item in validations], indent=2), encoding="utf-8"
     )
