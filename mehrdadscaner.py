@@ -48,12 +48,12 @@ CLOUDFLARE_BGP_IPV4_URL = (
 )
 XRAY_LATEST_RELEASE_API = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 DEFAULT_TIMEOUT = 2.5
-DEFAULT_CONCURRENCY = 64
-DEFAULT_LIMIT = 1000
+DEFAULT_CONCURRENCY = 96
+DEFAULT_LIMIT = 2000
 DEFAULT_SAMPLE_PER_RANGE = 20
 DEFAULT_DELAY = 0.0
 DEFAULT_JITTER = 0.0
-LOCAL_FAST_CONCURRENCY = 128
+LOCAL_FAST_CONCURRENCY = 192
 LOCAL_FAST_LIMIT = 10000
 LOCAL_FAST_DELAY = 0.0
 LOCAL_FAST_JITTER = 0.0
@@ -543,22 +543,76 @@ def prompt_config_string(prompt: str, default: str | None = None) -> str | None:
 
 
 def load_cached_clean_candidates(out_dir: Path) -> list[str]:
-    path = out_dir / "clean_candidates.txt"
-    if not path.exists():
-        return []
-    candidates = [
-        line.strip()
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    def _collect_ips_from_dir(directory: Path) -> tuple[list[str], list[str]]:
+        xray_ok: list[str] = []
+        stage1_ok: list[str] = []
+        for fname in ("valid_ips.txt", "xray_validated_ips.txt"):
+            fpath = directory / fname
+            if fpath.exists():
+                try:
+                    for line in fpath.read_text(encoding="utf-8").splitlines():
+                        item = line.strip()
+                        if item:
+                            xray_ok.append(item)
+                except OSError:
+                    pass
+        csv_path = directory / "xray_validated.csv"
+        if csv_path.exists():
+            try:
+                with csv_path.open("r", encoding="utf-8", newline="") as handle:
+                    for row in csv.DictReader(handle):
+                        if (row.get("ok") or "").strip().lower() == "true":
+                            ip = (row.get("ip") or "").strip()
+                            if ip:
+                                xray_ok.append(ip)
+            except OSError:
+                pass
+        clean_path = directory / "clean_candidates.txt"
+        if clean_path.exists():
+            try:
+                for line in clean_path.read_text(encoding="utf-8").splitlines():
+                    item = line.strip()
+                    if item:
+                        stage1_ok.append(item)
+            except OSError:
+                pass
+        return xray_ok, stage1_ok
+
+    dirs_to_check: list[Path] = []
+    if out_dir.exists():
+        dirs_to_check.append(out_dir)
+    scans_parent = out_dir.parent if out_dir.parent.name.lower() == "scans" else (out_dir / "scans")
+    if scans_parent.exists() and scans_parent.is_dir():
+        prev_scans = sorted(
+            [d for d in scans_parent.iterdir() if d.is_dir() and d != out_dir],
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        dirs_to_check.extend(prev_scans[:15])
+    if out_dir.parent.name.lower() == "scans" and out_dir.parent.parent.exists():
+        dirs_to_check.append(out_dir.parent.parent)
+
+    xray_ips: list[str] = []
+    stage1_ips: list[str] = []
+    for directory in dirs_to_check:
+        x_ips, s_ips = _collect_ips_from_dir(directory)
+        xray_ips.extend(x_ips)
+        stage1_ips.extend(s_ips)
+
     validated: list[str] = []
-    for item in candidates:
+    seen_cached: set[str] = set()
+    for item in xray_ips + stage1_ips:
+        if item in seen_cached:
+            continue
         try:
             ipaddress.IPv4Address(item)
         except Exception:
             continue
+        seen_cached.add(item)
         validated.append(item)
-    return unique_in_order(validated)
+        if len(validated) >= 500:
+            break
+    return validated
 
 
 def neighbor_candidates_from_results(
@@ -598,36 +652,41 @@ def neighbor_candidates_from_results(
 
 def phase1_required_score(profile: VlessProfile, ws_check: bool, min_score: int) -> int:
     transport = profile.transport.lower()
-    base = 3 if transport == "ws" and ws_check else 2
-    return max(min_score, base)
+    security = profile.security.lower()
+    if security == "reality":
+        max_possible = 1
+    elif security == "tls" and transport in {"ws", "httpupgrade"} and ws_check:
+        max_possible = 3
+    else:
+        max_possible = 2
+    return min(max_possible, max(1, min_score))
 
 
 def is_phase1_clean(
     result: ScanResult, profile: VlessProfile, ws_check: bool, min_score: int,
     phase1_latency_ms: int = PHASE1_LATENCY_MS,
 ) -> bool:
-    required_score = phase1_required_score(profile, ws_check, min_score)
-    transport = profile.transport.lower()
-    if transport == "ws" and ws_check:
-        return (
-            result.score >= required_score
-            and result.tcp_ok
-            and result.tls_ok
-            and result.ws_ok
-            and (phase1_latency_ms <= 0 or result.best_ms <= phase1_latency_ms)
-        )
-
     if phase1_latency_ms > 0 and result.best_ms > phase1_latency_ms:
         return False
-    if transport == "xhttp":
-        return result.score >= required_score and result.tcp_ok and result.tls_ok
-    if profile.security.lower() == "tls":
-        return result.score >= required_score and result.tcp_ok and result.tls_ok
-    if ws_check:
+    required_score = phase1_required_score(profile, ws_check, min_score)
+    transport = profile.transport.lower()
+    security = profile.security.lower()
+    uses_tls = security == "tls"
+
+    if security == "reality":
+        return result.score >= required_score and result.tcp_ok
+    if transport in {"ws", "httpupgrade"} and ws_check:
+        if uses_tls:
+            return (
+                result.score >= required_score
+                and result.tcp_ok
+                and result.tls_ok
+                and result.ws_ok
+            )
         return result.score >= required_score and result.tcp_ok and result.ws_ok
-    if profile.security.lower() != "tls":
-        return result.score >= required_score and result.tcp_ok and result.http_ok
-    return result.score >= required_score and result.tcp_ok
+    if uses_tls:
+        return result.score >= required_score and result.tcp_ok and result.tls_ok
+    return result.score >= required_score and result.tcp_ok and result.http_ok
 
 
 def collect_interactive_args(args: argparse.Namespace) -> argparse.Namespace:
@@ -893,19 +952,18 @@ def sample_from_ranges(
         weights = [1.0] * len(weights)
         total_weight = len(weights)
     
-    # Sample subnets proportionally to weights
+    # Sample subnets proportionally to weights with O(1) count tracking
+    subnet_counts: dict[str, int] = {}
     while len(output) < limit and subnets:
-        # Choose a subnet based on weights
         chosen_idx = rng.choices(range(len(subnets)), weights=weights, k=1)[0]
         chosen_subnet = subnets[chosen_idx]
         chosen_ranges = subnet_to_ranges[chosen_subnet]
-        
-        # Pick a random range from this subnet
+
         net = rng.choice(chosen_ranges)
         output.append(random_host_from_network(net, rng))
-        
-        # Remove this subnet if we've sampled enough from it
-        if len([ip for ip in output if ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(chosen_subnet)]) >= per_range:
+        subnet_counts[chosen_subnet] = subnet_counts.get(chosen_subnet, 0) + 1
+
+        if subnet_counts[chosen_subnet] >= per_range:
             subnets.pop(chosen_idx)
             weights.pop(chosen_idx)
     
@@ -947,13 +1005,17 @@ async def scan_candidate(
                 ip, port, tcp_ok, tls_ok, ws_ok, http_ok, tcp_ms, tls_ms, ws_ms, http_ms, "tcp_failed"
             )
 
-        uses_tls = profile.security.lower() == "tls"
+        security = profile.security.lower()
+        uses_tls = security == "tls"
+        is_reality = security == "reality"
         transport = profile.transport.lower()
         allow_insecure = query_value(
             profile, "allowInsecure", query_value(profile, "insecure", "0")
         ) in {"1", "true", "True"}
 
-        if ws_check and transport == "ws":
+        if is_reality:
+            error = "reality_tcp_ok"
+        elif ws_check and transport in {"ws", "httpupgrade"}:
             ws_ok, ws_ms, error = await time_websocket_upgrade(
                 ip, port, profile, timeout, use_tls=uses_tls, allow_insecure=allow_insecure
             )
@@ -966,50 +1028,24 @@ async def scan_candidate(
                 )
                 if not tls_ok:
                     return ScanResult(
-                        ip,
-                        port,
-                        tcp_ok,
-                        tls_ok,
-                        ws_ok,
-                        http_ok,
-                        tcp_ms,
-                        tls_ms,
-                        ws_ms,
-                        http_ms,
-                        "tls_failed",
+                        ip, port, tcp_ok, tls_ok, ws_ok, http_ok,
+                        tcp_ms, tls_ms, ws_ms, http_ms, "tls_failed",
                     )
-        elif transport == "xhttp":
-            if uses_tls:
-                tls_ok, tls_ms = await time_tls_handshake(
-                    ip, port, profile.sni, timeout, allow_insecure
-                )
-                if not tls_ok:
-                    return ScanResult(
-                        ip,
-                        port,
-                        tcp_ok,
-                        tls_ok,
-                        ws_ok,
-                        http_ok,
-                        tcp_ms,
-                        tls_ms,
-                        ws_ms,
-                        http_ms,
-                        "tls_failed",
-                    )
-            error = "xhttp_stage1_tcp_tls_only"
         elif uses_tls:
-            tls_ok, tls_ms = await time_tls_handshake(ip, port, profile.sni, timeout, allow_insecure)
+            tls_ok, tls_ms = await time_tls_handshake(
+                ip, port, profile.sni, timeout, allow_insecure
+            )
             if not tls_ok:
                 return ScanResult(
-                    ip, port, tcp_ok, tls_ok, ws_ok, http_ok, tcp_ms, tls_ms, ws_ms, http_ms, "tls_failed"
+                    ip, port, tcp_ok, tls_ok, ws_ok, http_ok,
+                    tcp_ms, tls_ms, ws_ms, http_ms, "tls_failed",
                 )
-            error = "tcp_tls_ok"
-        elif not ws_check:
-            error = "ws_skipped"
-            http_ok, http_ms = await time_http_request(ip, port, profile.host, timeout)
+            error = f"{transport or 'tcp'}_tls_ok"
         else:
-            error = f"unsupported_transport_{profile.transport or 'empty'}"
+            http_ok, http_ms = await time_http_request(
+                ip, port, profile.host, timeout, path=profile.path
+            )
+            error = "http_cf_ok" if http_ok else "http_failed"
     except Exception as exc:
         error = type(exc).__name__
 
@@ -1139,14 +1175,16 @@ async def time_http_request(
     port: int,
     host: str,
     timeout: float,
+    path: str = "/",
 ) -> tuple[bool, float | None]:
     start = time.perf_counter()
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port), timeout=timeout
         )
+        req_path = path if path.startswith("/") else f"/{path}"
         request = (
-            f"GET / HTTP/1.1\r\n"
+            f"GET {req_path} HTTP/1.1\r\n"
             f"Host: {host}\r\n"
             "User-Agent: MehrScanner/1.0\r\n"
             "Connection: close\r\n"
@@ -1154,12 +1192,20 @@ async def time_http_request(
         )
         writer.write(request.encode("ascii"))
         await writer.drain()
-        first_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        raw_head = await asyncio.wait_for(reader.read(2048), timeout=timeout)
         writer.close()
         await writer.wait_closed()
-        status_line = first_line.decode("latin-1", errors="replace").strip()
-        ok = status_line.startswith("HTTP/1.") or status_line.startswith("HTTP/2 ")
-        return ok, elapsed_ms(start)
+        head_text = raw_head.decode("latin-1", errors="replace")
+        lines = head_text.splitlines()
+        if not lines:
+            return False, None
+        status_line = lines[0].strip()
+        has_http = status_line.startswith("HTTP/1.") or status_line.startswith("HTTP/2 ")
+        if not has_http:
+            return False, None
+        lower_headers = "\n".join(lines[1:]).lower()
+        is_cf = ("cloudflare" in lower_headers) or ("cf-ray:" in lower_headers) or ("101 " in status_line)
+        return is_cf, elapsed_ms(start) if is_cf else None
     except Exception:
         return False, None
 
@@ -1209,6 +1255,7 @@ async def run_scan(
     round_number = 0
     frontier = unique_in_order(candidates)
     seen_ips: set[str] = set(frontier)
+    seen_endpoints: set[tuple[str, int]] = set()
     # Track hit rates per /24 subnet for weighted sampling
     subnet_hits: dict[str, int] = {}
     subnet_attempts: dict[str, int] = {}
@@ -1233,23 +1280,19 @@ async def run_scan(
             print("\nStage 1 stop requested. Keeping results found so far.")
             break
         round_number += 1
-        if round_number > 1 and (continuous or stop_after_hits is not None):
-            subnet_weights = _calculate_subnet_weights() if subnet_hits else None
-            frontier = (
-                unique_in_order(
-                    frontier
-                    + sample_from_ranges(
-                        ranges or [], sample_per_range, limit, seed + round_number, subnet_weights
-                    )
-                )
-                if ranges
-                else frontier
-            )
-        frontier = [ip for ip in frontier if ip not in seen_ips or round_number == 1]
-        if not frontier:
+        endpoints = [
+            (ip, port)
+            for ip in frontier
+            for port in ports
+            if (ip, port) not in seen_endpoints
+        ]
+        if not endpoints:
             break
+        for ep in endpoints:
+            seen_endpoints.add(ep)
+            seen_ips.add(ep[0])
         tasks = [
-            asyncio.create_task(guarded(ip, port)) for ip in frontier for port in ports
+            asyncio.create_task(guarded(ip, port)) for ip, port in endpoints
         ]
         total = len(tasks)
         round_clean: list[ScanResult] = []
@@ -1583,7 +1626,7 @@ def xray_outbound_for(profile: VlessProfile, result: ScanResult) -> dict:
         "kcp": "mkcp",
     }.get(profile.transport.lower(), profile.transport.lower() or "raw")
     stream_settings: dict = {
-        "method": transport_method,
+        "network": transport_method,
         "security": profile.security or "none",
     }
     if profile.security.lower() == "tls":
@@ -1631,6 +1674,18 @@ def xray_outbound_for(profile: VlessProfile, result: ScanResult) -> dict:
         if query_value(profile, "mode", "").lower() in {"multi", "multimode"}:
             grpc_settings["multiMode"] = True
         stream_settings["grpcSettings"] = grpc_settings
+    if profile.transport.lower() in {"tcp", "raw"}:
+        header_type = query_value(profile, "headerType", "").lower()
+        if header_type == "http":
+            stream_settings["rawSettings"] = {
+                "header": {
+                    "type": "http",
+                    "request": {
+                        "path": [profile.path or "/"],
+                        "headers": {"Host": [profile.host]} if profile.host else {},
+                    },
+                }
+            }
     if profile.transport.lower() == "httpupgrade":
         stream_settings["httpupgradeSettings"] = {
             "path": profile.path,
@@ -1723,13 +1778,26 @@ def validate_with_xray(
             creationflags=HIDDEN_PROCESS_FLAGS,
         )
         try:
-            for _ in range(16):
+            ready = False
+            deadline = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline:
                 if should_stop and should_stop():
                     return XrayValidationResult(
                         result.ip, result.port, False, None, None, None, 0, 0, "stage2_stopped"
                     )
-                time.sleep(0.05)
-            if proc.poll() is not None:
+                if proc.poll() is not None:
+                    stderr = (proc.stderr.read() if proc.stderr else "").strip()
+                    return XrayValidationResult(
+                        result.ip, result.port, False, None, None, None, 0, 0,
+                        stderr or "xray_exited"
+                    )
+                try:
+                    with socket.create_connection(("127.0.0.1", local_port), timeout=0.05):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.025)
+            if not ready and proc.poll() is not None:
                 stderr = (proc.stderr.read() if proc.stderr else "").strip()
                 return XrayValidationResult(
                     result.ip, result.port, False, None, None, None, 0, 0,
@@ -2009,6 +2077,7 @@ class XrayStage2Pipeline:
             max_workers=xray_concurrency
         )
         self.lock = threading.Lock()
+        self.persist_lock = threading.Lock()
         self.submitted_ips: set[str] = set()
         self.futures: dict[concurrent.futures.Future[XrayValidationResult], ScanResult] = {}
         self.validations: list[XrayValidationResult] = []
@@ -2070,13 +2139,14 @@ class XrayStage2Pipeline:
             f"down={fmt_mbps(validation.download_mbps)} "
             f"up={fmt_mbps(validation.upload_mbps)} note={validation.error}"
         )
-        persist_xray_progress(
-            snapshot,
-            self.profile,
-            self.out_dir,
-            self.config_count,
-            self.config_remark,
-        )
+        with self.persist_lock:
+            persist_xray_progress(
+                snapshot,
+                self.profile,
+                self.out_dir,
+                self.config_count,
+                self.config_remark,
+            )
 
     def finish(self) -> list[XrayValidationResult]:
         if self.should_stop and self.should_stop():
@@ -2175,9 +2245,9 @@ def write_xray_outputs(
     (out_dir / "xray_validated.json").write_text(
         json.dumps([asdict(item) for item in validations], indent=2), encoding="utf-8"
     )
-    with (out_dir / "xray_validated.csv").open(
-        "w", newline="", encoding="utf-8"
-    ) as handle:
+    csv_target = out_dir / "xray_validated.csv"
+    csv_tmp = out_dir / "xray_validated.csv.tmp"
+    with csv_tmp.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(
             handle,
             fieldnames=[
@@ -2195,6 +2265,7 @@ def write_xray_outputs(
         writer.writeheader()
         for item in validations:
             writer.writerow(asdict(item))
+    os.replace(csv_tmp, csv_target)
 
     config_results = [
         ScanResult(
@@ -2321,8 +2392,7 @@ async def recheck_stage1_ranking(
 
     async def probe(result: ScanResult) -> tuple[ScanResult, int, ScanResult | None]:
         async with semaphore:
-            clean_count = 0
-            best_clean: ScanResult | None = None
+            clean_probes: list[ScanResult] = []
             for _ in range(repeats):
                 probe_result = await scan_candidate(
                     result.ip, result.port, profile, timeout, ws_check
@@ -2330,10 +2400,12 @@ async def recheck_stage1_ranking(
                 if is_phase1_clean(
                     probe_result, profile, ws_check, min_score, phase1_latency_ms
                 ):
-                    clean_count += 1
-                    if best_clean is None or probe_result.best_ms < best_clean.best_ms:
-                        best_clean = probe_result
-            return result, clean_count, best_clean
+                    clean_probes.append(probe_result)
+            if not clean_probes:
+                return result, 0, None
+            clean_probes.sort(key=lambda item: item.best_ms)
+            median_probe = clean_probes[len(clean_probes) // 2]
+            return result, len(clean_probes), median_probe
 
     ranked = best_result_per_ip(sort_results(results))
     top_entries = ranked[:top]
@@ -2583,8 +2655,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--xray-concurrency",
         type=int,
         default=4,
-        choices=range(1, 8),
-        metavar="1-7",
+        choices=range(1, 129),
+        metavar="1-128",
         help="How many xray validations to run in parallel",
     )
     parser.add_argument(
@@ -2894,7 +2966,7 @@ def main() -> int:
                     continuous=keeps_scanning,
                     stop_after_hits=args.stop_after_hits,
                     out_dir=args.out,
-                    on_clean=stage2_pipeline.submit if stage2_pipeline else None,
+                    on_clean=stage2_pipeline.submit if (stage2_pipeline and args.xray_during_scan) else None,
                     should_stop=lambda: stage_stop_requested(args.control_dir, "stage1"),
                 )
             )
@@ -2915,13 +2987,14 @@ def main() -> int:
 
     except KeyboardInterrupt:
         print("\nStopped by user.")
+        effective_min_score = phase1_required_score(profile, not args.no_ws, args.min_score)
         results = load_live_hits(args.out)
         if results:
             write_outputs(
                 results, args.out, profile, args.config_count, args.config_remark,
-                min_score=args.min_score,
+                min_score=effective_min_score,
             )
-            print_summary(results, args.top, min_score=args.min_score)
+            print_summary(results, args.top, min_score=effective_min_score)
             if stage2_pipeline:
                 validations = stage2_pipeline.finish()
                 print_xray_summary(
@@ -2947,7 +3020,7 @@ def main() -> int:
                     upload_url=args.upload_url,
                     upload_bytes=args.upload_bytes,
                     should_stop=lambda: stage_stop_requested(args.control_dir, "stage2"),
-                    min_score=args.min_score,
+                    min_score=effective_min_score,
                 )
                 print_xray_summary(
                     validations,
@@ -2960,11 +3033,12 @@ def main() -> int:
             print("No hits were found before stopping.")
         return 130
 
+    effective_min_score = phase1_required_score(profile, not args.no_ws, args.min_score)
     write_outputs(
         results, args.out, profile, args.config_count, args.config_remark,
-        min_score=args.min_score,
+        min_score=effective_min_score,
     )
-    print_summary(results, args.top, min_score=args.min_score)
+    print_summary(results, args.top, min_score=effective_min_score)
     if stage2_pipeline:
         validations = stage2_pipeline.finish()
         print_xray_summary(
@@ -2990,7 +3064,7 @@ def main() -> int:
             upload_url=args.upload_url,
             upload_bytes=args.upload_bytes,
             should_stop=lambda: stage_stop_requested(args.control_dir, "stage2"),
-            min_score=args.min_score,
+            min_score=effective_min_score,
         )
         print_xray_summary(
             validations,
@@ -3004,3 +3078,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

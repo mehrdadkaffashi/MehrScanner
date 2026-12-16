@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import ctypes
 import ipaddress
 import json
 import os
@@ -12,6 +13,12 @@ import shutil
 import subprocess
 import sys
 import threading
+
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
 import tkinter as tk
 from datetime import date
 from pathlib import Path
@@ -40,17 +47,85 @@ DEFAULT_DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes=100000"
 DEFAULT_UPLOAD_URL = "https://speed.cloudflare.com/__up"
 HIDDEN_PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_PROCESS_GROUP_FLAG = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-THEMES = [
-    "flatly",
-    "cosmo",
-    "minty",
-    "darkly",
-    "superhero",
-    "vapor",
-    "solar",
-    "cyborg",
-]
-DARK_THEMES = {"darkly", "superhero", "vapor", "solar", "cyborg"}
+MODERN_PALETTES = {
+    "Midnight Dark": {
+        "dark": True,
+        "bg": "#0d1117",
+        "card": "#161b22",
+        "input": "#0d1117",
+        "border": "#30363d",
+        "fg": "#e6edf3",
+        "muted": "#8b949e",
+        "accent": "#2f81f7",
+        "accent_hover": "#58a6ff",
+        "select": "#1f3a5f",
+        "stripe": "#1c2128",
+        "btn_bg": "#21262d",
+        "btn_hover": "#30363d",
+        "success": "#238636",
+        "success_hover": "#2ea043",
+        "warning": "#9e6a03",
+        "warning_hover": "#bb8009",
+        "danger": "#da3633",
+        "danger_hover": "#f85149",
+        "info": "#1f6feb",
+        "info_hover": "#388bfd",
+        "log_bg": "#090c10",
+        "log_fg": "#c9d1d9",
+    },
+    "Obsidian": {
+        "dark": True,
+        "bg": "#09090b",
+        "card": "#18181b",
+        "input": "#09090b",
+        "border": "#27272a",
+        "fg": "#fafafa",
+        "muted": "#a1a1aa",
+        "accent": "#0ea5e9",
+        "accent_hover": "#38bdf8",
+        "select": "#0c4a6e",
+        "stripe": "#1f1f23",
+        "btn_bg": "#27272a",
+        "btn_hover": "#3f3f46",
+        "success": "#059669",
+        "success_hover": "#10b981",
+        "warning": "#d97706",
+        "warning_hover": "#f59e0b",
+        "danger": "#dc2626",
+        "danger_hover": "#ef4444",
+        "info": "#0284c7",
+        "info_hover": "#0ea5e9",
+        "log_bg": "#050507",
+        "log_fg": "#d4d4d8",
+    },
+    "Modern Light": {
+        "dark": False,
+        "bg": "#f1f5f9",
+        "card": "#ffffff",
+        "input": "#ffffff",
+        "border": "#cbd5e1",
+        "fg": "#0f172a",
+        "muted": "#64748b",
+        "accent": "#2563eb",
+        "accent_hover": "#1d4ed8",
+        "select": "#dbeafe",
+        "stripe": "#f8fafc",
+        "btn_bg": "#e2e8f0",
+        "btn_hover": "#cbd5e1",
+        "success": "#16a34a",
+        "success_hover": "#15803d",
+        "warning": "#d97706",
+        "warning_hover": "#b45309",
+        "danger": "#dc2626",
+        "danger_hover": "#b91c1c",
+        "info": "#0284c7",
+        "info_hover": "#0369a1",
+        "log_bg": "#0f172a",
+        "log_fg": "#e2e8f0",
+    },
+}
+THEMES = list(MODERN_PALETTES.keys())
+DARK_THEMES = {name for name, pal in MODERN_PALETTES.items() if pal["dark"]}
 
 PERSIAN_UI = {
     "Previous scans": "اسکن‌های قبلی", "Rescan": "اسکن دوباره", "Refresh": "تازه‌سازی", "Delete": "حذف",
@@ -111,10 +186,13 @@ class ScannerApp(WINDOW_BASE):
         self._stage2_stop_requested = False
         self.selected_scan = tk.StringVar()
         self.config_text = tk.StringVar(value=self.settings.get("last_config", ""))
-        self.theme_name = tk.StringVar(value=self.settings.get("theme", "flatly"))
+        saved_theme = self.settings.get("theme", "Midnight Dark")
+        if saved_theme not in MODERN_PALETTES:
+            saved_theme = "Midnight Dark"
+        self.theme_name = tk.StringVar(value=saved_theme)
         self.language = tk.StringVar(value=self.settings.get("language", "en"))
-        self.concurrency = tk.StringVar(value="64")
-        self.candidate_limit = tk.StringVar(value="200")
+        self.concurrency = tk.StringVar(value="96")
+        self.candidate_limit = tk.StringVar(value="2000")
         self.stop_after_hits = tk.StringVar(value="10000")
         self.timeout = tk.StringVar(value="2.5")
         self.neighbor_radius = tk.StringVar(value="1")
@@ -136,7 +214,7 @@ class ScannerApp(WINDOW_BASE):
         self.xray_path = tk.StringVar()
         self.run_stage2 = tk.BooleanVar(value=True)
         self.stage2_during_scan = tk.BooleanVar(value=True)
-        self.stage2_count = tk.StringVar(value="3000")
+        self.stage2_count = tk.StringVar(value="500")
         self.xray_concurrency = tk.StringVar(value="4")
         self.xray_timeout = tk.StringVar(value="10")
         self.test_url = tk.StringVar(value="http://cp.cloudflare.com/generate_204")
@@ -168,13 +246,7 @@ class ScannerApp(WINDOW_BASE):
 
     def _build_ui(self) -> None:
         self.app_style = ttk.Style()
-        if HAS_BOOTSTRAP:
-            self.app_style.theme_use(self._validated_theme())
-        else:
-            self.app_style.theme_use("clam")
-        self.app_style.configure("Title.TLabel", font=("Segoe UI", 18, "bold"))
-        self.app_style.configure("Run.TButton", font=("Segoe UI", 10, "bold"))
-        self._apply_muted_color()
+        self.app_style.theme_use("clam")
         self.columnconfigure(0, weight=1)
         self.rowconfigure(3, weight=1)
 
@@ -196,8 +268,7 @@ class ScannerApp(WINDOW_BASE):
         )
         self.theme_selector.grid(row=0, column=1, sticky="e")
         self.theme_selector.bind("<<ComboboxSelected>>", self._on_theme_selected)
-        if not HAS_BOOTSTRAP:
-            self.theme_selector.configure(state="disabled")
+        # Theme selector works natively via MODERN_PALETTES
         self.language_selector = ttk.Combobox(
             header, textvariable=self.language, state="readonly", values=("en", "fa"), width=8
         )
@@ -269,7 +340,7 @@ class ScannerApp(WINDOW_BASE):
 
         ttk.Checkbutton(
             phase2,
-            text="Fast mode: validate early clean IPs while Stage 1 scans",
+            text="Validate clean IPs live while Stage 1 scans",
             variable=self.stage2_during_scan,
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
         self._add_grid_fields(
@@ -304,7 +375,7 @@ class ScannerApp(WINDOW_BASE):
             "index": ("#", 45),
             "ip": ("IP address", 165),
             "port": ("Port", 65),
-            "latency": ("Best latency", 110),
+            "latency": ("Ping (S1)", 100),
             "tls": ("TLS", 80),
             "note": ("Details", 520),
         }
@@ -329,7 +400,7 @@ class ScannerApp(WINDOW_BASE):
         results_frame = ttk.LabelFrame(results_pane, text="Validated candidates", padding=10)
         results_frame.columnconfigure(0, weight=1)
         results_frame.rowconfigure(0, weight=1)
-        columns = ("index", "ip", "port", "status", "latency", "download", "upload", "details")
+        columns = ("index", "ip", "port", "status", "ping_s1", "latency", "download", "upload", "details")
         self.results = ttk.Treeview(
             results_frame,
             columns=columns,
@@ -337,14 +408,15 @@ class ScannerApp(WINDOW_BASE):
             selectmode="extended",
         )
         headings = {
-            "index": ("#", 45),
-            "ip": ("IP address", 155),
-            "port": ("Port", 65),
-            "status": ("Validated", 80),
-            "latency": ("Latency", 90),
-            "download": ("Download", 105),
-            "upload": ("Upload", 105),
-            "details": ("Details", 480),
+            "index": ("#", 42),
+            "ip": ("IP address", 145),
+            "port": ("Port", 60),
+            "status": ("Status", 82),
+            "ping_s1": ("Ping (S1)", 88),
+            "latency": ("Real Delay", 92),
+            "download": ("Download", 98),
+            "upload": ("Upload", 98),
+            "details": ("Details", 380),
         }
         for column, (label, width) in headings.items():
             self.results.heading(
@@ -416,8 +488,19 @@ class ScannerApp(WINDOW_BASE):
         log_frame = ttk.LabelFrame(self, text="Live scanner log", padding=8)
         log_frame.grid(row=5, column=0, sticky="ew", padx=18, pady=(0, 18))
         log_frame.columnconfigure(0, weight=1)
-        self.log = tk.Text(log_frame, height=8, wrap="word", state="disabled", font=("Cascadia Mono", 9))
+        self.log = tk.Text(
+            log_frame,
+            height=7,
+            wrap="word",
+            state="disabled",
+            font=("Cascadia Mono", 9),
+            relief="flat",
+            borderwidth=0,
+            padx=8,
+            pady=6,
+        )
         self.log.grid(row=0, column=0, sticky="ew")
+        self._apply_modern_theme()
 
     def _add_grid_fields(
         self,
@@ -562,37 +645,236 @@ class ScannerApp(WINDOW_BASE):
     ) -> ttk.Button:
         if command is not None:
             kwargs["command"] = command
-        if HAS_BOOTSTRAP and bootstyle:
-            kwargs["bootstyle"] = bootstyle
+        style_map = {
+            "success": "Success.TButton",
+            "warning": "Warning.TButton",
+            "danger": "Danger.TButton",
+            "danger-outline": "DangerOutline.TButton",
+            "primary": "Primary.TButton",
+            "info": "Info.TButton",
+            "secondary-outline": "Secondary.TButton",
+        }
+        if bootstyle and bootstyle in style_map:
+            kwargs["style"] = style_map[bootstyle]
         return ttk.Button(parent, text=text, **kwargs)
 
     def _validated_theme(self) -> str:
         theme = self.theme_name.get()
-        return theme if theme in THEMES else THEMES[0]
+        return theme if theme in MODERN_PALETTES else THEMES[0]
 
     def _theme_is_dark(self) -> bool:
         return self._validated_theme() in DARK_THEMES
 
-    def _apply_muted_color(self) -> None:
-        self.app_style.configure(
-            "Muted.TLabel",
-            foreground="#8b96a5" if self._theme_is_dark() else "#4b5563",
+    def _set_win_titlebar_dark(self, dark: bool) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            self.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            val = ctypes.c_int(1 if dark else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)
+            )
+        except Exception:
+            pass
+
+    def _apply_modern_theme(self) -> None:
+        pal = MODERN_PALETTES[self._validated_theme()]
+        s = self.app_style
+        s.theme_use("clam")
+        self.configure(background=pal["bg"])
+        self._set_win_titlebar_dark(pal["dark"])
+
+        s.configure(".", background=pal["bg"], foreground=pal["fg"], font=("Segoe UI", 10))
+        s.configure("TFrame", background=pal["bg"])
+        s.configure(
+            "TLabelframe",
+            background=pal["card"],
+            bordercolor=pal["border"],
+            lightcolor=pal["border"],
+            darkcolor=pal["border"],
+            borderwidth=1,
+            relief="solid",
+        )
+        s.configure(
+            "TLabelframe.Label",
+            background=pal["card"],
+            foreground=pal["accent_hover"] if pal["dark"] else pal["accent"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        s.configure("TLabel", background=pal["bg"], foreground=pal["fg"])
+        s.configure("Title.TLabel", background=pal["bg"], foreground=pal["fg"], font=("Segoe UI", 19, "bold"))
+        s.configure("Muted.TLabel", background=pal["bg"], foreground=pal["muted"], font=("Segoe UI", 9))
+
+        s.configure(
+            "TEntry",
+            fieldbackground=pal["input"],
+            foreground=pal["fg"],
+            insertcolor=pal["fg"],
+            bordercolor=pal["border"],
+            lightcolor=pal["border"],
+            darkcolor=pal["border"],
+            padding=(8, 5),
+        )
+        s.map("TEntry", bordercolor=[("focus", pal["accent"])])
+        s.configure(
+            "TCombobox",
+            fieldbackground=pal["input"],
+            background=pal["btn_bg"],
+            foreground=pal["fg"],
+            arrowcolor=pal["fg"],
+            bordercolor=pal["border"],
+            padding=(8, 5),
+        )
+        s.map(
+            "TCombobox",
+            fieldbackground=[("readonly", pal["input"])],
+            foreground=[("readonly", pal["fg"])],
+            bordercolor=[("focus", pal["accent"])],
+        )
+        s.configure(
+            "TCheckbutton",
+            background=pal["card"],
+            foreground=pal["fg"],
+            indicatorbackground=pal["input"],
+            indicatorforeground=pal["accent"],
+            font=("Segoe UI", 9),
+        )
+        s.map(
+            "TCheckbutton",
+            background=[("active", pal["card"])],
+            foreground=[("active", pal["fg"])],
+        )
+        s.configure("TPanedwindow", background=pal["bg"])
+        s.configure("Sash", sashthickness=6, background=pal["border"])
+
+        # Base neutral button
+        s.configure(
+            "TButton",
+            background=pal["btn_bg"],
+            foreground=pal["fg"],
+            bordercolor=pal["border"],
+            lightcolor=pal["btn_bg"],
+            darkcolor=pal["btn_bg"],
+            borderwidth=1,
+            relief="flat",
+            padding=(12, 6),
+            font=("Segoe UI", 9, "bold"),
+        )
+        s.map(
+            "TButton",
+            background=[("active", pal["btn_hover"]), ("disabled", pal["bg"])],
+            foreground=[("disabled", pal["muted"])],
         )
 
-    def _on_theme_selected(self, _event: object = None) -> None:
-        if not HAS_BOOTSTRAP:
-            return
-        self.app_style.theme_use(self._validated_theme())
-        self._apply_muted_color()
+        # Semantic buttons
+        for style_name, bg_key, hover_key in (
+            ("Success.TButton", "success", "success_hover"),
+            ("Warning.TButton", "warning", "warning_hover"),
+            ("Danger.TButton", "danger", "danger_hover"),
+            ("Primary.TButton", "accent", "accent_hover"),
+            ("Info.TButton", "info", "info_hover"),
+        ):
+            s.configure(
+                style_name,
+                background=pal[bg_key],
+                foreground="#ffffff",
+                bordercolor=pal[bg_key],
+                padding=(14, 7),
+                font=("Segoe UI", 10, "bold"),
+            )
+            s.map(
+                style_name,
+                background=[("active", pal[hover_key]), ("disabled", pal["btn_bg"])],
+                foreground=[("disabled", pal["muted"])],
+            )
+
+        s.configure(
+            "DangerOutline.TButton",
+            background=pal["btn_bg"],
+            foreground=pal["danger_hover"],
+            bordercolor=pal["danger"],
+            padding=(12, 7),
+            font=("Segoe UI", 9, "bold"),
+        )
+        s.map(
+            "DangerOutline.TButton",
+            background=[("active", pal["danger"]), ("disabled", pal["bg"])],
+            foreground=[("active", "#ffffff"), ("disabled", pal["muted"])],
+        )
+        s.configure(
+            "Secondary.TButton",
+            background=pal["btn_bg"],
+            foreground=pal["fg"],
+            bordercolor=pal["border"],
+            padding=(12, 7),
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        # Treeview styling
+        s.configure(
+            "Treeview",
+            background=pal["card"],
+            fieldbackground=pal["card"],
+            foreground=pal["fg"],
+            bordercolor=pal["border"],
+            rowheight=28,
+            font=("Segoe UI", 10),
+        )
+        s.map(
+            "Treeview",
+            background=[("selected", pal["select"])],
+            foreground=[("selected", "#ffffff" if pal["dark"] else pal["fg"])],
+        )
+        s.configure(
+            "Treeview.Heading",
+            background=pal["btn_bg"],
+            foreground=pal["fg"],
+            bordercolor=pal["border"],
+            relief="flat",
+            padding=(8, 6),
+            font=("Segoe UI", 9, "bold"),
+        )
+        s.map("Treeview.Heading", background=[("active", pal["btn_hover"])])
+        s.configure(
+            "Vertical.TScrollbar",
+            background=pal["btn_bg"],
+            troughcolor=pal["card"],
+            bordercolor=pal["card"],
+            arrowcolor=pal["muted"],
+        )
+
+        # Make Labels/Frames inside LabelFrames match card background
+        self._tint_card_children(self, pal["card"])
+        if hasattr(self, "log"):
+            self.log.configure(background=pal["log_bg"], foreground=pal["log_fg"], insertbackground=pal["fg"])
         self._configure_tree_stripes()
+
+    def _tint_card_children(self, widget: tk.Misc, card_bg: str, inside_card: bool = False) -> None:
+        is_card = inside_card or isinstance(widget, ttk.LabelFrame)
+        if inside_card:
+            if isinstance(widget, ttk.Frame):
+                self.app_style.configure("Card.TFrame", background=card_bg)
+                widget.configure(style="Card.TFrame")
+            elif isinstance(widget, ttk.Label) and str(widget.cget("style")) in {"", "TLabel"}:
+                self.app_style.configure("Card.TLabel", background=card_bg, foreground=MODERN_PALETTES[self._validated_theme()]["fg"])
+                widget.configure(style="Card.TLabel")
+        for child in widget.winfo_children():
+            self._tint_card_children(child, card_bg, inside_card=is_card)
+
+    def _apply_muted_color(self) -> None:
+        pal = MODERN_PALETTES[self._validated_theme()]
+        self.app_style.configure("Muted.TLabel", foreground=pal["muted"])
+
+    def _on_theme_selected(self, _event: object = None) -> None:
+        self._apply_modern_theme()
         self._save_settings()
 
     def _configure_tree_stripes(self) -> None:
-        if not HAS_BOOTSTRAP:
-            return
-        alt = self.app_style.colors.get("light") or self.app_style.colors.get("bg") or "#f0f0f0"
-        self.phase1_results.tag_configure("oddrow", background=alt)
-        self.results.tag_configure("oddrow", background=alt)
+        pal = MODERN_PALETTES[self._validated_theme()]
+        self.phase1_results.tag_configure("oddrow", background=pal["stripe"])
+        self.results.tag_configure("oddrow", background=pal["stripe"])
+        self.results.tag_configure("pendingrow", foreground=pal["muted"])
 
     @staticmethod
     def _today_stamp() -> str:
@@ -759,13 +1041,18 @@ class ScannerApp(WINDOW_BASE):
         neighbor_radius = "0" if specific_targets else str(
             positive_int(self.neighbor_radius.get(), "Neighbor radius", allow_zero=True)
         )
+        eff_concurrency = integer_in_range(self.concurrency.get(), "Parallel checks", 1, 256)
+        eff_limit = positive_int(self.candidate_limit.get(), "Candidates per batch")
+        if self.local_fast.get():
+            eff_concurrency = max(eff_concurrency, 192)
+            eff_limit = max(eff_limit, 5000)
         command = [
             str(self._scanner_python()),
             "-u",
             str(SCANNER_PATH),
             "--config", config,
-            "--concurrency", str(integer_in_range(self.concurrency.get(), "Parallel checks", 1, 256)),
-            "--limit", str(positive_int(self.candidate_limit.get(), "Candidates per batch")),
+            "--concurrency", str(eff_concurrency),
+            "--limit", str(eff_limit),
             "--stop-after-hits", str(positive_int(self.stop_after_hits.get(), "Stop after clean hits")),
             "--timeout", str(positive_float(self.timeout.get(), "Stage 1 timeout")),
             "--neighbor-radius", neighbor_radius,
@@ -811,8 +1098,6 @@ class ScannerApp(WINDOW_BASE):
             command.append("--use-system-proxy")
         if self.check_tun.get():
             command.append("--check-tun")
-        # A unified scan always returns verified IPs; Stage 1 remains an internal pre-filter.
-        self.run_stage2.set(True)
         if self.run_stage2.get():
             download_bytes = int(positive_float_or_zero(self.download_kb.get(), "Download KB") * 1024)
             upload_bytes = int(positive_float_or_zero(self.upload_kb.get(), "Upload KB") * 1024)
@@ -821,7 +1106,7 @@ class ScannerApp(WINDOW_BASE):
                     "--xray",
                     *( ["--xray-during-scan"] if self.stage2_during_scan.get() else [] ),
                     "--stage2-count", str(positive_int(self.stage2_count.get(), "IPs to validate")),
-                    "--xray-concurrency", str(integer_in_range(self.xray_concurrency.get(), "Parallel validations", 1, 7)),
+                    "--xray-concurrency", str(integer_in_range(self.xray_concurrency.get(), "Parallel validations", 1, 128)),
                     "--xray-timeout", str(positive_float(self.xray_timeout.get(), "Stage 2 timeout")),
                     "--xray-test-url", self.test_url.get().strip(),
                     "--download-url", self.download_url.get().strip(),
@@ -940,9 +1225,11 @@ class ScannerApp(WINDOW_BASE):
                     path.unlink()
             self.stage2_rows = []
             self._render_stage2_rows(self.stage2_rows)
-            candidate_path = self.active_output_dir / "rerun_candidates.txt"
-            candidate_path.write_text("\n".join(ips) + "\n", encoding="utf-8")
-            command = self._build_rescan_command(self.config_text.get().strip(), candidate_path, len(ips))
+            command = self._build_command(self.config_text.get().strip())
+            if "--xray-during-scan" in command:
+                command.remove("--xray-during-scan")
+            if "--skip-stage1" not in command:
+                command.append("--skip-stage1")
             self._append_log(f"Re-run Stage 2 command: {' '.join(command)}\n")
             self._start_process(command)
             self.rerun_stage2_button.configure(state="disabled")
@@ -1119,11 +1406,20 @@ class ScannerApp(WINDOW_BASE):
         if not path.exists():
             return
         try:
+            is_hits_file = (path.name == "hits.csv")
             min_score_value = self._int_or_zero(self.min_score.get()) or 3
+            if not is_hits_file:
+                try:
+                    prof = scanner.parse_vless_url(self.config_text.get().strip())
+                    min_score_value = scanner.phase1_required_score(
+                        prof, not self.skip_websocket.get(), min_score_value
+                    )
+                except Exception:
+                    pass
             best_by_ip: dict[str, dict[str, str]] = {}
             with path.open("r", encoding="utf-8", newline="") as handle:
                 for row in csv.DictReader(handle):
-                    if self._int_or_zero(row.get("score", "0")) < min_score_value:
+                    if not is_hits_file and self._int_or_zero(row.get("score", "0")) < min_score_value:
                         continue
                     ip = row.get("ip", "")
                     if not ip:
@@ -1150,27 +1446,67 @@ class ScannerApp(WINDOW_BASE):
             return
         # Preserve current selection by IP
         selected_ips = {self.results.item(item, "values")[1] for item in self.results.selection()}
-        
+
         self.stage2_rows = []
         for row in self.results.get_children():
             self.results.delete(row)
         path = self.active_output_dir / "xray_validated.csv"
-        if not path.exists():
-            return
-        try:
-            with path.open("r", encoding="utf-8", newline="") as handle:
-                for row in csv.DictReader(handle):
-                    if self._stage2_row_is_useful(row):
-                        self.stage2_rows.append(row)
-            self._render_stage2_rows(self.stage2_rows)
-            
-            # Restore selection
-            if selected_ips:
-                for item in self.results.get_children():
-                    if self.results.item(item, "values")[1] in selected_ips:
-                        self.results.selection_add(item)
-        except OSError as exc:
-            self._append_log(f"Could not load results: {exc}\n")
+        phase1_ping_by_ip: dict[str, str] = {}
+        for p1_row in self.phase1_rows:
+            p1_ip = (p1_row.get("ip") or "").strip()
+            if p1_ip:
+                phase1_ping_by_ip[p1_ip] = (
+                    p1_row.get("ws_ms") or p1_row.get("tls_ms") or p1_row.get("http_ms") or p1_row.get("tcp_ms") or ""
+                )
+
+        tested_ips: set[str] = set()
+        completed_ok: list[dict[str, str]] = []
+        if path.exists():
+            try:
+                with path.open("r", encoding="utf-8", newline="") as handle:
+                    for row in csv.DictReader(handle):
+                        ip = (row.get("ip") or "").strip()
+                        if ip:
+                            tested_ips.add(ip)
+                        if self._stage2_row_is_useful(row):
+                            row["ping_s1"] = phase1_ping_by_ip.get(ip, "")
+                            completed_ok.append(row)
+            except OSError as exc:
+                self._append_log(f"Could not load results: {exc}\n")
+
+        completed_ok.sort(key=lambda r: self._float_or_inf(r.get("latency_ms", "")))
+
+        # While scanning, also show Stage 1 clean IPs waiting for Xray validation
+        pending_rows: list[dict[str, str]] = []
+        if self.process is not None and self.run_stage2.get():
+            max_stage2 = self._int_or_zero(self.stage2_count.get()) or 500
+            for p1_row in self.phase1_rows:
+                ip = (p1_row.get("ip") or "").strip()
+                if not ip or ip in tested_ips:
+                    continue
+                if len(tested_ips) + len(pending_rows) >= max_stage2:
+                    break
+                pending_rows.append(
+                    {
+                        "ip": ip,
+                        "port": p1_row.get("port", ""),
+                        "ok": "pending",
+                        "ping_s1": phase1_ping_by_ip.get(ip, ""),
+                        "latency_ms": "",
+                        "download_mbps": "",
+                        "upload_mbps": "",
+                        "error": "Testing with Xray...",
+                    }
+                )
+
+        self.stage2_rows = completed_ok + pending_rows
+        self._render_stage2_rows(self.stage2_rows)
+
+        # Restore selection
+        if selected_ips:
+            for item in self.results.get_children():
+                if self.results.item(item, "values")[1] in selected_ips:
+                    self.results.selection_add(item)
 
     def _render_phase1_rows(self, rows: list[dict[str, str]]) -> None:
         for row in self.phase1_results.get_children():
@@ -1194,29 +1530,41 @@ class ScannerApp(WINDOW_BASE):
         for row in self.results.get_children():
             self.results.delete(row)
         self._stage2_iids = []
-        for index, row in enumerate((row for row in rows if self._stage2_row_is_useful(row)), start=1):
+        for index, row in enumerate(rows, start=1):
+            ok_val = (row.get("ok") or "").strip().lower()
+            is_pending = (ok_val == "pending")
+            if not is_pending and not self._stage2_row_is_useful(row):
+                continue
             iid = f"stage2-{index}"
             self._stage2_iids.append(iid)
+            status_text = "Testing..." if is_pending else ("Yes" if ok_val == "true" else "No")
+            details_text = row.get("error", "") if is_pending else self._format_stage2_details(row.get("error", ""))
+            row_tags = []
+            if index % 2 == 0:
+                row_tags.append("oddrow")
+            if is_pending:
+                row_tags.append("pendingrow")
             self.results.insert(
                 "",
                 "end",
                 iid=iid,
-                tags=("oddrow",) if index % 2 == 0 else (),
+                tags=tuple(row_tags),
                 values=(
                     index,
                     row.get("ip", ""),
                     row.get("port", ""),
-                    "Yes" if row.get("ok") == "True" else "No",
+                    status_text,
+                    self._format_latency(row.get("ping_s1", "")),
                     self._format_latency(row.get("latency_ms", "")),
                     self._format_speed(row.get("download_mbps", "")),
                     self._format_speed(row.get("upload_mbps", "")),
-                    self._format_stage2_details(row.get("error", "")),
+                    details_text,
                 ),
             )
 
     @staticmethod
     def _stage2_row_is_useful(row: dict[str, str]) -> bool:
-        """Show only successful validations with a practical latency."""
+        """Show only successful Stage 2 validations with a practical latency."""
         if row.get("ok", "").strip().lower() != "true":
             return False
         if "timeout" in row.get("error", "").lower():
@@ -1225,7 +1573,7 @@ class ScannerApp(WINDOW_BASE):
             latency = float(row.get("latency_ms", ""))
         except (TypeError, ValueError):
             return False
-        return latency <= 2000
+        return latency <= 3000
 
     def copy_selected_phase1(self) -> None:
         items = self.phase1_results.selection()
@@ -1387,6 +1735,8 @@ class ScannerApp(WINDOW_BASE):
             return row.get(column if column != "tls" else "tls_ok", "").lower()
         if column == "index":
             return self._float_or_inf(row.get("latency_ms", ""))
+        if column == "ping_s1":
+            return self._float_or_inf(row.get("ping_s1", ""))
         if column == "latency":
             return self._float_or_inf(row.get("latency_ms", ""))
         if column == "download":
@@ -1555,3 +1905,6 @@ class ScannerApp(WINDOW_BASE):
 
 if __name__ == "__main__":
     ScannerApp().mainloop()
+
+
+
